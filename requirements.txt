@@ -1,4 +1,6 @@
-streamlit>=1.37
-yfinance
-pandas
-numpy
+plotly
+requests
+smartapi-python
+pyotp
+logzero
+websocket-client
