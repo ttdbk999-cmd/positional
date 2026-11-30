@@ -84,6 +84,22 @@ def session_days(raw):
     if d is None: return []
     return sorted({ix.tz_convert(IST).date() for ix in d.index}, reverse=True)
 
+def vol_now(raw, t, sday):
+    """shares traded today so far (lakhs) and RVOL = today's volume till now / average of previous days till the same time"""
+    try:
+        v = raw[t]["Volume"].dropna()
+    except Exception:
+        return None, None
+    v.index = v.index.tz_convert(IST)
+    dates = pd.Index([ix.date() for ix in v.index]); tod = pd.Index([ix.time() for ix in v.index])
+    td = v[dates == sday]
+    if td.empty: return None, None
+    cut = td.index[-1].time()
+    prev = [float(v[(dates == dd) & (tod <= cut)].sum()) for dd in sorted(set(dates)) if dd < sday]
+    prev = [x for x in prev[-4:] if x > 0]
+    cur = float(td.sum())
+    return round(cur / 1e5, 1), (round(cur / np.mean(prev), 2) if prev else None)
+
 def build(pick):
     raw = load_live(str(int(time.time()) // REFRESH_SEC))
     days = session_days(raw)
@@ -98,7 +114,8 @@ def build(pick):
         d = d[[ix.tz_convert(IST).date() == sday for ix in d.index]]
         if d.empty: continue
         o, ltp = float(d.Open.iloc[0]), float(d.Close.iloc[-1])
-        rows.append({"Stock": s, "Sector": SYM2SEC[s], "LTP": round(ltp, 2),
+        sh, rv = vol_now(raw, t, sday)
+        rows.append({"Stock": s, "Sector": SYM2SEC[s], "LTP": round(ltp, 2), "Shares (L)": sh, "RVOL": rv,
                      "Gap %": round((o / b["pdc"] - 1) * 100, 2), "From open %": round((ltp / o - 1) * 100, 2),
                      "Day %": round((ltp / b["pdc"] - 1) * 100, 2), "Open": round(o, 2),
                      "PDH": round(b["pdh"], 2), "PDL": round(b["pdl"], 2),
@@ -652,7 +669,7 @@ def board():
                  hide_index=True, width="stretch")
     ce_secs = list(dict.fromkeys(news_ce + list(g[g.Side == "CE"].Sector.head(3))))
     pe_secs = list(dict.fromkeys(news_pe + list(g[g.Side == "PE"].Sector.head(2))))
-    cols = ["Stock", "Tag", "Sector", "LTP", "Gap %", "From open %", "Open", "PDH", "PDL", "5d vs sector"]
+    cols = ["Stock", "Tag", "Sector", "LTP", "Gap %", "From open %", "RVOL", "RVOL rank", "Shares (L)", "Open", "PDH", "PDL", "5d vs sector"]
     ce = S[S.Sector.isin(ce_secs)].copy()
     ce["Tag"] = np.where(ce.Inside, "INSIDE", "") + np.where(ce.Sector.isin(news_ce), " NEWS", "") + np.where(ce["Above PDH"], " >PDH", "")
     ce = ce.sort_values("From open %", ascending=False)
@@ -660,6 +677,8 @@ def board():
     pe_pick = pe.Inside & (pe["5d vs sector"] >= 2)
     pe["Tag"] = np.where(pe_pick, "PICK", np.where(pe.Inside, "INSIDE", "")) + np.where(pe.Sector.isin(news_pe), " NEWS", "") + np.where(pe["Below PDL"], " <PDL", "")
     pe = pe.assign(_p=pe_pick).sort_values(["_p", "Inside", "5d vs sector"], ascending=[False, False, False])
+    for tb in (ce, pe):
+        tb["RVOL rank"] = tb.RVOL.rank(ascending=False, method="min").astype("Int64")
     raw1 = load_live(str(int(time.time()) // REFRESH_SEC))
     log = []
     for tb, side in ((ce, "CE"), (pe, "PE")):
