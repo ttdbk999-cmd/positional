@@ -352,6 +352,28 @@ SCRIP_URL = "https://margincalculator.angelone.in/OpenAPI_File/files/OpenAPIScri
 ANGEL_IV = {"1m": ("ONE_MINUTE", 4), "3m": ("THREE_MINUTE", 8), "5m": ("FIVE_MINUTE", 15), "15m": ("FIFTEEN_MINUTE", 30),
             "30m": ("THIRTY_MINUTE", 45), "1h": ("ONE_HOUR", 90), "1D": ("ONE_DAY", 365)}
 
+import threading
+_ANGEL_LOCK = threading.Lock()
+_ANGEL_LAST = [0.0]
+ANGEL_GAP = 0.45   # seconds between Angel data calls (Angel allows ~3/sec for candles)
+
+def angel_call(fn, *args):
+    """one Angel call at a time, spaced out; retries when Angel says 'exceeding access rate'"""
+    for attempt in range(5):
+        with _ANGEL_LOCK:
+            wait = ANGEL_GAP - (time.time() - _ANGEL_LAST[0])
+            if wait > 0: time.sleep(wait)
+            try:
+                return fn(*args)
+            except Exception as e:
+                msg = str(e).lower()
+                if "rate" not in msg and "access denied" not in msg and "too many" not in msg:
+                    raise
+            finally:
+                _ANGEL_LAST[0] = time.time()
+        time.sleep(1.5 * (attempt + 1))
+    raise RuntimeError("Angel is busy (rate limit) - try again in a minute")
+
 def angel_ready():
     try:
         a = st.secrets["angel"]
@@ -415,12 +437,13 @@ def fut_contract(sym):
     f = m[(m.instrumenttype == "FUTSTK") & (m.name == sym) & (m.exp >= today_ist())].sort_values("exp")
     return None if f.empty else f.iloc[0]
 
+@st.cache_data(ttl=60, show_spinner=False)
 def angel_candles(exchange, token, tf, days=None):
     iv, dflt = ANGEL_IV[tf]
     obj = angel_session(str(today_ist()))
     to = datetime.now(IST)
     fr = to - timedelta(days=days or dflt)
-    r = obj.getCandleData({"exchange": exchange, "symboltoken": str(token), "interval": iv,
+    r = angel_call(obj.getCandleData, {"exchange": exchange, "symboltoken": str(token), "interval": iv,
                            "fromdate": fr.strftime("%Y-%m-%d 09:15"), "todate": to.strftime("%Y-%m-%d %H:%M")})
     rows = (r or {}).get("data") or []
     if not rows: return pd.DataFrame()
@@ -433,7 +456,7 @@ def angel_oi_change(token):
     obj = angel_session(str(today_ist()))
     to = datetime.now(IST); fr = to - timedelta(days=10)
     try:
-        r = obj.getOIData({"exchange": "NFO", "symboltoken": str(token), "interval": "ONE_DAY",
+        r = angel_call(obj.getOIData, {"exchange": "NFO", "symboltoken": str(token), "interval": "ONE_DAY",
                            "fromdate": fr.strftime("%Y-%m-%d 09:15"), "todate": to.strftime("%Y-%m-%d %H:%M")})
         rows = (r or {}).get("data") or []
         vals = [float(x.get("oi", x.get("openInterest", np.nan))) if isinstance(x, dict) else float(x[-1]) for x in rows]
@@ -447,10 +470,9 @@ def angel_quotes(tokens):
     obj = angel_session(str(today_ist()))
     out = {}
     for i in range(0, len(tokens), 50):
-        r = obj.getMarketData("FULL", {"NFO": [str(t) for t in tokens[i:i + 50]]})
+        r = angel_call(obj.getMarketData, "FULL", {"NFO": [str(t) for t in tokens[i:i + 50]]})
         for q in ((r or {}).get("data") or {}).get("fetched", []) or []:
             out[str(q.get("symbolToken"))] = q
-        time.sleep(1.0)
     return out
 
 def spread_pct(q):
@@ -476,8 +498,7 @@ def enrich_top(pt_records, key):
         p5 = p6 = p7 = 0; rsi1h = oi = sp = None
         if c is not None:
             r["Contract"] = c.symbol; r["Expiry"] = str(c.exp); r["Strike"] = c.strike; r["Lot"] = c.lotsize
-            h1 = angel_candles("NFO", c.token, "1h", days=20)
-            time.sleep(0.4)
+            h1 = angel_candles("NFO", str(c.token), "1h", days=20)
             if len(h1) > 6:
                 rr = rsi(h1.Close, 5)
                 rsi1h = round(float(rr.iloc[-1]), 1)
@@ -489,7 +510,7 @@ def enrich_top(pt_records, key):
         if f is not None:
             qf = quotes.get(str(f.token), {})
             pc = qf.get("percentChange")
-            oi = angel_oi_change(f.token); time.sleep(0.4)
+            oi = angel_oi_change(f.token)
             if pc is not None and oi is not None:
                 if float(pc) * sg > 0 and oi > 0: p6 = 10          # price with us + OI building
                 elif float(pc) * sg > 0: p6 = 5                      # price with us, OI unwinding
@@ -508,7 +529,7 @@ def draw_option_chart(sym, side, expiry, strike, tf, ema_n, s1, s2, rsi_n, rsi_m
     if c.empty:
         st.warning("Contract not found in Angel's instrument list."); return
     c = c.iloc[0]
-    d = angel_candles("NFO", c.token, tf)
+    d = angel_candles("NFO", str(c.token), tf)
     if d.empty:
         st.warning("No candles from Angel for this contract / timeframe (no trades yet, or holiday)."); return
     cl = d.Close
