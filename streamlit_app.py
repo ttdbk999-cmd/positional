@@ -540,7 +540,7 @@ def enrich_top(pt_records, key):
     return pd.DataFrame(rows).sort_values("Score %", ascending=False)
 
 # ======================= OPTION CHART =======================
-def draw_option_chart(sym, side, expiry, strike, tf, ema_n, s1, s2, rsi_n, rsi_ma, st_n, st_m, show_zgl):
+def draw_option_chart(sym, side, expiry, strike, tf, ema_n, s1, s2, rsi_n, rsi_ma, st_n, st_m, show_zgl, height=740, key=None):
     o = contracts(sym, side)
     c = o[(o.exp == expiry) & (o.strike == strike)]
     if c.empty:
@@ -592,9 +592,9 @@ def draw_option_chart(sym, side, expiry, strike, tf, ema_n, s1, s2, rsi_n, rsi_m
     fig.update_xaxes(type="category", nticks=10, rangeslider_visible=False)
     fig.update_yaxes(range=[0, 100], row=2, col=1)
     fig.update_yaxes(title_text="option premium", row=1, col=1, secondary_y=False)
-    fig.update_layout(height=740, margin=dict(l=10, r=90, t=40, b=10), legend=dict(orientation="h", y=1.05),
+    fig.update_layout(height=height, margin=dict(l=10, r=90, t=40, b=10), legend=dict(orientation="h", y=1.05),
                       title=f"{c.symbol}  (lot {c.lotsize})  {tf}  LTP {float(cl.iloc[-1]):g}")
-    st.plotly_chart(fig, width="stretch")
+    st.plotly_chart(fig, width="stretch", key=key)
 
 
 st.title("F&O Live Sector Scanner")
@@ -811,48 +811,56 @@ with tab2:
 
 with tab3:
     if not angel_ready():
-        st.error("Option charts need your Angel One login in Streamlit Secrets (see the setup steps). Yahoo has no NSE option prices.")
+        st.error("Option charts need your Angel One login in Streamlit Secrets. Yahoo has no NSE option prices.")
     else:
         tops = st.session_state.get("top_rows", [])
-        names = [r["Stock"] for r in tops] + [s for s in SYM2SEC if s not in [r["Stock"] for r in tops]]
-        c1, c2, c3, c4, c5 = st.columns([2, 1, 1.4, 1.4, 1])
-        sym = c1.selectbox("Stock", names, index=0)
-        dside = next((r["Side"] for r in tops if r["Stock"] == sym), "CE")
-        side = c2.selectbox("Side", ["CE", "PE"], index=0 if dside == "CE" else 1)
-        try:
-            oc = contracts(sym, side)
-        except Exception as e:
-            oc = pd.DataFrame(); st.error(f"Angel instrument list error: {e}")
-        if oc.empty:
-            st.warning("No option contracts found for this stock.")
-        else:
-            exps = sorted(oc.exp.unique())
-            de = pick_expiry(exps)
-            expiry = c3.selectbox("Expiry", exps, index=exps.index(de))
-            strikes = sorted(oc[oc.exp == expiry].strike.unique())
-            spot = next((r["LTP"] for r in tops if r["Stock"] == sym), None)
-            if spot is None:
+        c1, c2, c3 = st.columns([1, 1, 2])
+        tf = c1.selectbox("Timeframe (all charts)", list(ANGEL_IV), index=2)
+        n_show = c2.selectbox("Charts", [4, 6, 8, 10, 12, 16, 20], index=3)
+        c3.caption("Opens by itself: ATM option of the top stocks from Positional priority, nearest expiry "
+                   "(next one if 3 or fewer days left), CE or PE as scored. Grey line + yellow ZGL + red PDH/PDL = stock, right axis.")
+        with st.expander("Indicator settings"):
+            a1, a2, a3, a4, a5, a6, a7, a8 = st.columns(8)
+            ema_n = a1.number_input("EMA", 2, 400, 89)
+            s1 = a2.number_input("SMA fast", 2, 400, 20)
+            s2 = a3.number_input("SMA slow", 2, 400, 200)
+            rsi_n = a4.number_input("RSI length", 2, 100, 15)
+            rsi_ma = a5.number_input("RSI MA (candles)", 1, 100, 10)
+            st_n = a6.number_input("Supertrend ATR", 2, 50, 7)
+            st_m = a7.number_input("Supertrend mult", 0.5, 10.0, 3.0, step=0.5)
+            show_z = a8.checkbox("Stock + ZGL (right axis)", value=True)
+        ind = (int(ema_n), int(s1), int(s2), int(rsi_n), int(rsi_ma), int(st_n), float(st_m), show_z)
+        if not tops:
+            st.info("Waiting for Positional priority scores ...")
+        grid = st.columns(2)
+        for i, r in enumerate(tops[:n_show]):
+            with grid[i % 2]:
                 try:
-                    dd = frame_v(load_daily(str(today_ist())), sym + ".NS"); spot = float(dd.Close.iloc[-1])
+                    c = atm_contract(r["Stock"], r["Side"], float(r["LTP"]))
+                    if c is None:
+                        st.warning(f"{r['Stock']}: no option contract found"); continue
+                    draw_option_chart(r["Stock"], r["Side"], c.exp, c.strike, tf, *ind, height=560, key=f"auto{i}")
+                except Exception as e:
+                    st.error(f"{r['Side']} {r['Stock']}: {e}")
+        with st.expander("Open any other stock / strike"):
+            m1, m2, m3, m4 = st.columns([2, 1, 1.4, 1.4])
+            sym = m1.selectbox("Stock", list(SYM2SEC))
+            side = m2.selectbox("Side", ["CE", "PE"])
+            try:
+                oc = contracts(sym, side)
+            except Exception as e:
+                oc = pd.DataFrame(); st.error(f"Angel instrument list error: {e}")
+            if len(oc):
+                exps = sorted(oc.exp.unique()); de = pick_expiry(exps)
+                expiry = m3.selectbox("Expiry", exps, index=exps.index(de))
+                strikes = sorted(oc[oc.exp == expiry].strike.unique())
+                try:
+                    spot = float(frame_v(load_daily(str(today_ist())), sym + ".NS").Close.iloc[-1])
                 except Exception:
                     spot = strikes[len(strikes) // 2]
-            atm = min(strikes, key=lambda k: abs(k - spot))
-            strike = c4.selectbox(f"Strike (ATM {atm:g})", strikes, index=strikes.index(atm))
-            tf = c5.selectbox("Timeframe", list(ANGEL_IV), index=2)
-            with st.expander("Indicator settings"):
-                a1, a2, a3, a4, a5, a6, a7, a8 = st.columns(8)
-                ema_n = a1.number_input("EMA", 2, 400, 89)
-                s1 = a2.number_input("SMA fast", 2, 400, 20)
-                s2 = a3.number_input("SMA slow", 2, 400, 200)
-                rsi_n = a4.number_input("RSI length", 2, 100, 15)
-                rsi_ma = a5.number_input("RSI MA (candles)", 1, 100, 10)
-                st_n = a6.number_input("Supertrend ATR", 2, 50, 7)
-                st_m = a7.number_input("Supertrend mult", 0.5, 10.0, 3.0, step=0.5)
-                show_z = a8.checkbox("Stock + ZGL (right axis)", value=True)
-            try:
-                draw_option_chart(sym, side, expiry, strike, tf, int(ema_n), int(s1), int(s2), int(rsi_n), int(rsi_ma),
-                                  int(st_n), float(st_m), show_z)
-            except Exception as e:
-                st.error(f"Chart error: {e}")
-            st.caption("Option candles from Angel One. Grey line + yellow ZGL lines + red PDH/PDL = the underlying stock on the right axis. "
-                       "SMA 200 needs 200 candles of the chosen timeframe.")
+                atm = min(strikes, key=lambda k: abs(k - spot))
+                strike = m4.selectbox(f"Strike (ATM {atm:g})", strikes, index=strikes.index(atm))
+                try:
+                    draw_option_chart(sym, side, expiry, strike, tf, *ind, key="manual")
+                except Exception as e:
+                    st.error(f"Chart error: {e}")
