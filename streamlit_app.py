@@ -549,6 +549,7 @@ def draw_option_chart(sym, side, expiry, strike, tf, ema_n, s1, s2, rsi_n, rsi_m
     d = angel_candles("NFO", str(c.token), tf)
     if d.empty:
         st.warning("No candles from Angel for this contract / timeframe (no trades yet, or holiday)."); return
+    if d.index.tz is not None: d.index = d.index.tz_convert(IST).tz_localize(None)   # show IST clock time
     cl = d.Close
     stl, std = supertrend(d, st_n, st_m)
     r = rsi(cl, rsi_n); rm = r.rolling(rsi_ma).mean()
@@ -567,6 +568,7 @@ def draw_option_chart(sym, side, expiry, strike, tf, ema_n, s1, s2, rsi_n, rsi_m
         tok = eq_token(sym)
         u = angel_candles("NSE", tok, tf) if tok else pd.DataFrame()
         if len(u):
+            if u.index.tz is not None: u.index = u.index.tz_convert(IST).tz_localize(None)
             u = u.reindex(d.index, method="ffill")
             fig.add_trace(go.Scatter(x=x, y=u.Close, name=f"{sym} (right axis)", line=dict(color="#9e9e9e", width=1)),
                           1, 1, secondary_y=True)
@@ -589,11 +591,22 @@ def draw_option_chart(sym, side, expiry, strike, tf, ema_n, s1, s2, rsi_n, rsi_m
     fig.add_trace(go.Scatter(x=x, y=rm, name=f"RSI MA {rsi_ma}", line=dict(color="#ffb300", width=1.1)), 2, 1)
     for lvl, col in ((70, "#ef9a9a"), (50, "#bdbdbd"), (30, "#a5d6a7")):
         fig.add_hline(y=lvl, line=dict(color=col, width=1, dash="dot"), row=2, col=1)
-    fig.update_xaxes(type="category", nticks=10, rangeslider_visible=False)
+    # readable time axis: ~8 labels, time on top line, date under it when the day changes
+    step = max(1, len(d) // 8); pos = list(range(0, len(d), step)); tv, tt, lastday = [], [], None
+    for i in pos:
+        ix = d.index[i]
+        if tf == "1D":
+            tv.append(x[i]); tt.append(ix.strftime("%d-%b<br>%Y") if ix.year != lastday else ix.strftime("%d-%b")); lastday = ix.year
+        else:
+            tv.append(x[i]); tt.append(ix.strftime("%H:%M<br>%d-%b") if ix.date() != lastday else ix.strftime("%H:%M")); lastday = ix.date()
+    fig.update_xaxes(type="category", tickmode="array", tickvals=tv, ticktext=tt, tickangle=0,
+                     rangeslider_visible=False, showgrid=True)
+    fig.update_xaxes(showticklabels=False, row=1, col=1)
+    fig.update_xaxes(showticklabels=True, row=2, col=1)
     fig.update_yaxes(range=[0, 100], row=2, col=1)
     fig.update_yaxes(title_text="option premium", row=1, col=1, secondary_y=False)
     fig.update_layout(height=height, margin=dict(l=10, r=90, t=40, b=10), legend=dict(orientation="h", y=1.05),
-                      title=f"{c.symbol}  (lot {c.lotsize})  {tf}  LTP {float(cl.iloc[-1]):g}")
+                      title=f"{c.symbol}  (lot {c.lotsize})  {tf}  LTP {float(cl.iloc[-1]):g}  |  last candle {d.index[-1].strftime('%d-%b %H:%M')} IST")
     st.plotly_chart(fig, width="stretch", key=key)
 
 
@@ -646,6 +659,114 @@ def zgl_map(day_key, sday_str):
         except Exception:
             out[tk[:-3]] = []
     return out
+
+# ======================= 1h SMA9 WATCH (tested: 21+ hrs above 1h SMA9 + hour volume >= 1.5x its 5-day same-hour avg
+#                          -> lift 1.49, median +1.02% in 3 sessions, 63% up; 218 stocks, 120 sessions) =======================
+WATCH_STREAK, BUILD_STREAK, BURST_X = 21, 14, 1.5
+
+def closed_1h(d, now):
+    """keep only finished hourly candles (the 15:15 candle ends 15:30)"""
+    ends = [min(ix + pd.Timedelta(hours=1), ix.normalize() + pd.Timedelta(hours=15, minutes=30)) for ix in d.index]
+    return d[[e <= now for e in ends]]
+
+@st.cache_data(ttl=3600, show_spinner="Loading 1h candles for 218 stocks from Angel (about 2 min, once an hour) ...")
+def angel_1h_all(hour_key):
+    """finished 1h candles (09:15 ... 15:15), last 60 days, every F&O stock - shared by the watch and IMP Observe tabs"""
+    now = pd.Timestamp(datetime.now(IST)).tz_localize(None)
+    out = {}
+    for s in SYM2SEC:
+        tok = eq_token(s)
+        if not tok: continue
+        try:
+            d = angel_candles("NSE", tok, "1h", days=60)
+        except Exception:
+            continue
+        if d is None or len(d) < 40: continue
+        d = d.copy()
+        if d.index.tz is not None: d.index = d.index.tz_convert(IST).tz_localize(None)
+        d = closed_1h(d[d.index.minute == 15], now)
+        if len(d) >= 40: out[s] = d
+    return out
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def watch_table(hour_key):
+    rows = []
+    for s, d in angel_1h_all(hour_key).items():
+        c, v = d.Close, d.Volume
+        s9 = c.rolling(9).mean(); ab = (c > s9).astype(int)
+        streak = ab.groupby((ab != ab.shift()).cumsum()).cumsum() * ab
+        hr = pd.Series(d.index.hour, index=d.index)
+        avg5 = v.groupby(hr.values).transform(lambda x: x.shift(1).rolling(5, min_periods=3).mean())
+        burst = (v / avg5.where(avg5 > 0)).replace([np.inf, -np.inf], np.nan)   # no average volume -> no burst
+        last_day = d.index[-1].date()
+        today = [ix.date() == last_day for ix in d.index]
+        hot = (burst >= BURST_X) & (streak >= BUILD_STREAK) & pd.Series(today, index=d.index)
+        st_now, b_now = int(streak.iloc[-1]), float(burst.iloc[-1]) if pd.notna(burst.iloc[-1]) else None
+        if st_now < BUILD_STREAK: continue
+        bt = hot[hot].index
+        if st_now >= WATCH_STREAK and b_now is not None and b_now >= BURST_X: status = "BURST NOW"
+        elif st_now >= WATCH_STREAK and len(bt): status = "BURST TODAY"
+        elif st_now >= WATCH_STREAK: status = "WATCH"
+        else: status = "BUILDING"
+        first_above = streak[streak == 1].index
+        rows.append({"Stock": s, "Sector": SYM2SEC[s], "Status": status, "Price": round(float(c.iloc[-1]), 2),
+                     "Streak hrs": st_now, "Above since": first_above[-1].strftime("%d-%b %H:%M") if len(first_above) else "",
+                     "vs SMA9 %": round(float((c.iloc[-1] / s9.iloc[-1] - 1) * 100), 2),
+                     "Last hr burst": None if b_now is None else round(b_now, 2),
+                     "Burst times today": ", ".join(ix.strftime("%H:%M") for ix in bt),
+                     "Max burst today": round(float(burst[today].max()), 2) if burst[today].notna().any() else None,
+                     "Last candle": d.index[-1].strftime("%d-%b %H:%M")})
+    W = pd.DataFrame(rows)
+    if W.empty: return W
+    order = {"BURST NOW": 0, "BURST TODAY": 1, "WATCH": 2, "BUILDING": 3}
+    W["_o"] = W.Status.map(order)
+    return W.sort_values(["_o", "Max burst today", "Streak hrs"], ascending=[True, False, False]).drop(columns="_o")
+
+# ======================= IMP OBSERVE: 1h close above SMA21 for 21+ hrs AND daily RSI(8) > 70 (checked at each day's close) =======================
+OBS_HRS, OBS_RSI, OBS_DAYS = 21, 70, 10
+
+def rsi_full(s, n):
+    dl = s.diff(); up = dl.clip(lower=0).ewm(alpha=1 / n, adjust=False).mean()
+    dn = (-dl.clip(upper=0)).ewm(alpha=1 / n, adjust=False).mean()
+    r = 100 - 100 / (1 + up / dn.replace(0, np.nan))
+    return r.where(~((dn == 0) & (up > 0)), 100.0)              # only gains -> RSI 100
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def imp_observe(hour_key):
+    rows = []
+    for s, d in angel_1h_all(hour_key).items():
+        c = d.Close
+        s21 = c.rolling(21).mean(); a = (c > s21).astype(int)
+        st21 = a.groupby((a != a.shift()).cumsum()).cumsum() * a
+        day = pd.Index([ix.date() for ix in d.index])
+        dc = c.groupby(day).last()                              # daily close (last finished hourly candle)
+        r8 = rsi_full(dc, 8)
+        hrs = st21.groupby(day).last()
+        d21 = ((c / s21 - 1) * 100).groupby(day).last()
+        for dt in dc.index:
+            rows.append({"Date": dt, "Stock": s, "Sector": SYM2SEC[s], "Close": round(float(dc[dt]), 2),
+                         "Hrs above SMA21": int(hrs[dt]), "% above SMA21": round(float(d21[dt]), 2) if pd.notna(d21[dt]) else None,
+                         "Daily RSI8": round(float(r8[dt]), 1) if pd.notna(r8[dt]) else None,
+                         "ok": bool(hrs[dt] >= OBS_HRS and pd.notna(r8[dt]) and r8[dt] > OBS_RSI), "Now": float(dc.iloc[-1])})
+    R = pd.DataFrame(rows)
+    if R.empty: return R, R, None
+    R = R.sort_values(["Stock", "Date"])
+    R["NEW"] = R.ok & ~R.groupby("Stock").ok.shift(1, fill_value=False)
+    days = sorted(R.Date.unique()); last = days[-1]
+    R["To now %"] = ((R.Now / R.Close - 1) * 100).round(2) + 0.0
+    # FIRST in sector = no stock of that sector was in the list during the previous 3 sessions
+    okd = R[R.ok]
+    sec_days = {(r.Sector, r.Date) for r in okd.itertuples()}
+    pos = {dd: i for i, dd in enumerate(days)}
+    def first(r):
+        i = pos[r.Date]
+        return not any((r.Sector, days[j]) in sec_days for j in range(max(0, i - 3), i))
+    R["First in sector"] = [first(r) if r.NEW else False for r in R.itertuples()]
+    R["Check"] = np.where(R["To now %"] < -25, "split/bonus?", "")
+    keep = set(days[-OBS_DAYS:])
+    H = R[R.ok & R.Date.isin(keep)].copy()
+    T = H[H.Date == last].copy()
+    return H, T, last
 
 @st.fragment(run_every=REFRESH_SEC)
 def board():
@@ -754,7 +875,7 @@ def board():
         st.write("No alerts yet.")
 
 
-tab1, tab2, tab3 = st.tabs(["Live board", "Positional priority", "Option charts"])
+tab1, tab5, tab4, tab2, tab3 = st.tabs(["Live board", "IMP Observe", "1h SMA9 watch", "Positional priority", "Option charts"])
 
 with tab1:
     board()
@@ -864,3 +985,77 @@ with tab3:
                     draw_option_chart(sym, side, expiry, strike, tf, *ind, key="manual")
                 except Exception as e:
                     st.error(f"Chart error: {e}")
+
+with tab4:
+    st.caption(f"Under observation = stock closing above the 1h SMA 9 for {BUILD_STREAK}+ hourly candles in a row "
+               f"(WATCH = {WATCH_STREAK}+, about 3 days). BURST = an hourly candle's volume >= {BURST_X}x the average of the same "
+               "hour over the last 5 days. Backtest (218 stocks, 120 sessions): WATCH + BURST -> lift 1.49, median +1.02% "
+               "over 3 sessions, 63% up. Entry = next hourly candle. Angel 1h candles, closed candles only. Manual orders only.")
+    if not angel_ready():
+        st.error("Needs the Angel One login in Streamlit Secrets.")
+    else:
+        hk = (datetime.now(IST) - timedelta(minutes=16)).strftime("%Y%m%d%H")
+        try:
+            W = watch_table(hk)
+        except Exception as e:
+            W = pd.DataFrame(); st.error(f"Angel error: {e}")
+        if W.empty:
+            st.info("No stock is above its 1h SMA 9 for 14+ hours right now.")
+        else:
+            zm = zgl_map(str(today_ist()), str(today_ist()))
+            nz = [room_to_next(zm.get(r.Stock, []), r.Price, "CE") for _, r in W.iterrows()]
+            W.insert(5, "Next ZGL", [None if a is None else round(a, 2) for a, _ in nz])
+            W.insert(6, "Room %", [None if b is None else round(b, 2) for _, b in nz])
+            n = W.Status.value_counts()
+            st.markdown(f"**BURST NOW {n.get('BURST NOW', 0)} | BURST TODAY {n.get('BURST TODAY', 0)} | "
+                        f"WATCH {n.get('WATCH', 0)} | BUILDING {n.get('BUILDING', 0)}** | last candle {W['Last candle'].max()}")
+            seen = st.session_state.setdefault("burst_seen", set())
+            for _, r in W[W.Status == "BURST NOW"].iterrows():
+                k = r.Stock + r["Last candle"]
+                if k not in seen:
+                    seen.add(k); st.toast(f"BURST {r.Stock} ({r.Sector}) {r['Last candle']} - {r['Last hr burst']}x volume, "
+                                          f"{r['Streak hrs']} hrs above 1h SMA9")
+            st.dataframe(W, hide_index=True, width="stretch", height=640)
+
+with tab5:
+    st.caption(f"Rule at the day's close: 1h close above SMA 21 for {OBS_HRS}+ hourly candles in a row AND daily RSI(8) > {OBS_RSI}. "
+               "NEW = in the list today but not the session before. FIRST = first stock of its sector in the list (none of its sector "
+               "in the previous 3 sessions). Angel 1h candles, finished candles only. Manual orders only.")
+    if not angel_ready():
+        st.error("Needs the Angel One login in Streamlit Secrets.")
+    else:
+        hk = (datetime.now(IST) - timedelta(minutes=16)).strftime("%Y%m%d%H")
+        try:
+            OH, OT, olast = imp_observe(hk)
+        except Exception as e:
+            OH = OT = pd.DataFrame(); olast = None; st.error(f"Angel error: {e}")
+        if OH.empty:
+            st.info("No stock meets the rule in the last 10 sessions.")
+        else:
+            st.markdown(f"**{pd.Timestamp(olast).strftime('%d-%b-%Y')}: {len(OT)} stocks | NEW today {int(OT.NEW.sum())} | "
+                        f"FIRST in sector {int(OT['First in sector'].sum())}**")
+            zm = zgl_map(str(today_ist()), str(today_ist()))
+            nz = [room_to_next(zm.get(r.Stock, []), r.Close, "CE") for _, r in OT.iterrows()]
+            OT["Next ZGL"] = [None if a is None else round(a, 2) for a, _ in nz]
+            OT["Room %"] = [None if b is None else round(b, 2) for _, b in nz]
+            OT["Tag"] = np.where(OT["First in sector"], "FIRST", np.where(OT.NEW, "NEW", ""))
+            OT = OT.sort_values(["First in sector", "NEW", "Daily RSI8"], ascending=False)
+            st.dataframe(OT[["Stock", "Tag", "Sector", "Close", "Hrs above SMA21", "% above SMA21", "Daily RSI8", "Next ZGL", "Room %"]],
+                         hide_index=True, width="stretch")
+            st.subheader("By date - new stocks each session")
+            cnt = OH.groupby("Date").agg(Total=("Stock", "size"), New=("NEW", "sum"), First=("First in sector", "sum")).reset_index()
+            cnt = cnt.sort_values("Date", ascending=False)
+            cnt["Date"] = [pd.Timestamp(x).strftime("%d-%b") for x in cnt.Date]
+            c1, c2 = st.columns([1, 3])
+            c1.dataframe(cnt, hide_index=True, width="stretch")
+            N = OH[OH.NEW].sort_values(["Date", "First in sector", "Sector"], ascending=[False, False, True]).copy()
+            N["Tag"] = np.where(N["First in sector"], "FIRST", "NEW")
+            N["Date"] = [pd.Timestamp(x).strftime("%d-%b") for x in N.Date]
+            N = N.rename(columns={"Close": "Close that day"})
+            c2.dataframe(N[["Date", "Stock", "Tag", "Sector", "Close that day", "To now %", "Daily RSI8", "Hrs above SMA21", "Check"]],
+                         hide_index=True, width="stretch", height=520)
+            st.subheader("By sector - when each joined")
+            S = OH[OH.NEW].copy(); S["d"] = [pd.Timestamp(x).strftime("%d-%b") for x in S.Date]
+            g = S.sort_values("Date").groupby("Sector").apply(
+                lambda x: " -> ".join(f"{dd}: {', '.join(x[x.d == dd].Stock)}" for dd in dict.fromkeys(x.d)))
+            st.dataframe(pd.DataFrame({"Sector": g.index, "Joined (date: stocks)": g.values}), hide_index=True, width="stretch")
