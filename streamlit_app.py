@@ -632,6 +632,21 @@ def stock_events(d1, sday, side, pdh, pdl):
     return {"now": bool(len(okd) and okd.iloc[-1]), "since": al[-1][0] if al and okd.iloc[-1] else None,
             "aligns": al, "brk": bt, "brk_px": None if brk.empty else float(brk.iloc[0])}
 
+@st.cache_data(ttl=3600, show_spinner=False)
+def zgl_map(day_key, sday_str):
+    """ZGL levels per stock from completed daily candles before the session day"""
+    sd = datetime.strptime(sday_str, "%Y-%m-%d").date()
+    raw = load_daily(day_key); out = {}
+    for tk in TICKERS:
+        d = frame_v(raw, tk)
+        if d is None: continue
+        d = d[[ix.date() < sd for ix in d.index]]
+        try:
+            out[tk[:-3]] = zgl_levels(d, today=sd) if len(d) > 30 else []
+        except Exception:
+            out[tk[:-3]] = []
+    return out
+
 @st.fragment(run_every=REFRESH_SEC)
 def board():
     try:
@@ -669,7 +684,7 @@ def board():
                  hide_index=True, width="stretch")
     ce_secs = list(dict.fromkeys(news_ce + list(g[g.Side == "CE"].Sector.head(3))))
     pe_secs = list(dict.fromkeys(news_pe + list(g[g.Side == "PE"].Sector.head(2))))
-    cols = ["Stock", "Tag", "Sector", "LTP", "Gap %", "From open %", "RVOL", "RVOL rank", "Shares (L)", "Open", "PDH", "PDL", "5d vs sector"]
+    cols = ["Stock", "Tag", "Sector", "LTP", "Gap %", "From open %", "Next ZGL", "Room %", "RVOL", "RVOL rank", "Shares (L)", "Open", "PDH", "PDL", "5d vs sector"]
     ce = S[S.Sector.isin(ce_secs)].copy()
     ce["Tag"] = np.where(ce.Inside, "INSIDE", "") + np.where(ce.Sector.isin(news_ce), " NEWS", "") + np.where(ce["Above PDH"], " >PDH", "")
     ce = ce.sort_values("From open %", ascending=False)
@@ -677,6 +692,11 @@ def board():
     pe_pick = pe.Inside & (pe["5d vs sector"] >= 2)
     pe["Tag"] = np.where(pe_pick, "PICK", np.where(pe.Inside, "INSIDE", "")) + np.where(pe.Sector.isin(news_pe), " NEWS", "") + np.where(pe["Below PDL"], " <PDL", "")
     pe = pe.assign(_p=pe_pick).sort_values(["_p", "Inside", "5d vs sector"], ascending=[False, False, False])
+    zm = zgl_map(str(today_ist()), str(sday))
+    for tb, sd in ((ce, "CE"), (pe, "PE")):
+        nz = [room_to_next(zm.get(r.Stock, []), r.LTP, sd) for _, r in tb.iterrows()]
+        tb["Next ZGL"] = [None if a is None else round(a, 2) for a, _ in nz]
+        tb["Room %"] = [None if b is None else round(b, 2) for _, b in nz]
     for tb in (ce, pe):
         tb["RVOL rank"] = tb.RVOL.rank(ascending=False, method="min").astype("Int64")
     raw1 = load_live(str(int(time.time()) // REFRESH_SEC))
