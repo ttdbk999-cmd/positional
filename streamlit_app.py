@@ -7,7 +7,7 @@
 #   CE: news sector stocks that opened INSIDE yesterday's PDL-PDH range
 #   PE PICK: opened INSIDE range + fell least in 5 days vs its sector
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, time as dtime
 import numpy as np, pandas as pd, yfinance as yf, streamlit as st
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
@@ -282,6 +282,10 @@ def classify(pct):
 def positional_table(day_key, live_key):
     daily = load_daily(day_key)
     today = today_ist()
+    try:
+        live = load_live(str(int(time.time()) // REFRESH_SEC))     # same 1m download as the live board (shared cache)
+    except Exception:
+        live = None
     rows, rets = [], {}
     for t in TICKERS:
         s = t[:-3]
@@ -298,7 +302,7 @@ def positional_table(day_key, live_key):
         d = frame_v(daily, t)
         if d is None or len(d) < 60 or s not in R.index: continue
         c = d["Close"]; v = d["Volume"]
-        done = d[[ix.date() < today for ix in d.index]]           # completed days -> ZGL + PDH/PDL
+        done = d.iloc[:-1]                                         # days before the latest session -> ZGL + PDH/PDL/PDC
         if len(done) < 30: continue
         s20, s200 = sma(c, 20), sma(c, 200)
         r6 = rsi(c, 6)
@@ -306,52 +310,63 @@ def positional_table(day_key, live_key):
         last = c.iloc[-1]
         rvol = v.iloc[-1] / v.iloc[-21:-1].mean() if v.iloc[-21:-1].mean() > 0 else np.nan
         v5 = v.iloc[-5:].mean() / v.iloc[-25:-5].mean() if v.iloc[-25:-5].mean() > 0 else np.nan
-        levels = zgl_levels(done, today=today)
+        levels = zgl_levels(done, today=d.index[-1].date())
         pdh, pdl = float(done["High"].iloc[-1]), float(done["Low"].iloc[-1])
         sec = SYM2SEC[s]
-        best = None
-        for side in ("CE", "PE"):
-            sg = 1 if side == "CE" else -1
-            # 1) daily trend & indicators (25)
-            p1 = 0
-            p1 += 5 if (last - s20.iloc[-1]) * sg > 0 else 0
-            p1 += 5 if not np.isnan(s200.iloc[-1]) and (last - s200.iloc[-1]) * sg > 0 else 0
-            p1 += 3 if not np.isnan(s200.iloc[-1]) and (s20.iloc[-1] - s200.iloc[-1]) * sg > 0 else 0
-            p1 += 6 if std.iloc[-1] == sg else 0
-            p1 += 3 if (r6.iloc[-1] - 50) * sg > 0 else 0
-            p1 += 3 if (r6.iloc[-1] - r6.iloc[-2]) * sg > 0 else 0
-            # 2) sector strength 1/3/5/10 days (20): 2.5 if sector median in direction + 2.5 if sector top-5 that period
-            p2 = 0.0
-            for k in (1, 3, 5, 10):
-                col = secmed[k] * sg
-                p2 += 2.5 if col[sec] > 0 else 0
-                p2 += 2.5 if col.rank(ascending=False)[sec] <= 5 else 0
-            # 3) volume (15)
-            p3 = (8 if rvol >= 1.5 else 5 if rvol >= 1.2 else 2 if rvol >= 1.0 else 0) + \
-                 (7 if v5 >= 1.3 else 4 if v5 >= 1.1 else 2 if v5 >= 1.0 else 0)
-            # 4) room to next ZGL level (10)
-            nxt, room = room_to_next(levels, last, side)
-            p4 = 10 if room is None else (10 if room >= 3 else 7 if room >= 2 else 4 if room >= 1 else 0)
-            pts = p1 + p2 + p3 + p4
-            if best is None or pts > best["pts"]:
-                best = {"side": side, "pts": pts, "p1": p1, "p2": p2, "p3": p3, "p4": p4, "nxt": nxt, "room": room}
-        pct = best["pts"] / AVAILABLE_MAX * 100
-        side = best["side"]; sg = 1 if side == "CE" else -1
+        pdc = float(done["Close"].iloc[-1])
+        side = "CE" if last >= pdc else "PE"                       # original GAPBOARD direction: LTP vs previous close
+        sg = 1 if side == "CE" else -1
+        # time-matched RVOL and today's shares from the live 1m data (same as the live board), else daily
+        sh_l, rv_tm = vol_now(live, t, d.index[-1].date()) if live is not None else (None, None)
+        rvol_use = rv_tm if rv_tm is not None else rvol
+        shares = int(sh_l * 1e5) if sh_l is not None else int(v.iloc[-1])
+        r6v = float(r6.iloc[-1])
+        # --- 7 conditions (same definitions as TradePulse) ---
+        c_rsi6 = r6v > 70 if side == "CE" else r6v < 30
+        c_s20 = (last - s20.iloc[-1]) * sg > 0
+        c_s200 = (not np.isnan(s200.iloc[-1])) and (last - s200.iloc[-1]) * sg > 0
+        c_st = std.iloc[-1] == sg
+        c_rvol = bool(rvol_use >= 1.2) if rvol_use == rvol_use else False
+        c_sh = shares >= 50000
+        # 1) daily trend & indicators (25) - TradePulse points
+        if c_rsi6: rp = 7
+        elif (r6v >= 62 if side == "CE" else r6v <= 38): rp = 5
+        elif (r6v >= 55 if side == "CE" else r6v <= 45): rp = 3
+        elif (r6v >= 50 if side == "CE" else r6v <= 50): rp = 1.5
+        else: rp = 0
+        p1 = min(25, rp + (6 if c_s20 else 0) + (6 if c_s200 else 0) + (6 if c_st else 0))
+        # 2) sector strength 1/3/5/10 days (20)
+        p2 = 0.0
+        for k in (1, 3, 5, 10):
+            col = secmed[k] * sg
+            p2 += 2.5 if col[sec] > 0 else 0
+            p2 += 2.5 if col.rank(ascending=False)[sec] <= 5 else 0
+        # 3) volume (15)
+        p3 = (8 if rvol_use >= 1.5 else 5 if rvol_use >= 1.2 else 2 if rvol_use >= 1.0 else 0) + \
+             (7 if v5 >= 1.3 else 4 if v5 >= 1.1 else 2 if v5 >= 1.0 else 0)
+        # 4) room to next ZGL level (10)
+        nxt, room = room_to_next(levels, last, side)
+        p4 = 10 if room is None else (10 if room >= 3 else 7 if room >= 2 else 4 if room >= 1 else 0)
+        sup, sup_room = room_to_next(levels, last, "PE" if side == "CE" else "CE")   # ZGL support (CE) / resistance (PE)
+        gaps = (done["Open"] / done["Close"].shift(1) - 1).abs().iloc[-20:] * 100
+        pts = p1 + p2 + p3 + p4
         brk = (last > pdh) if side == "CE" else (last < pdl)
-        rows.append({"Stock": s, "Sector": sec, "Side": side, "Score %": round(pct, 1), "Class": classify(pct),
-                     "Trend /25": best["p1"], "Sector /20": best["p2"], "Volume /15": best["p3"], "ZGL room /10": best["p4"],
+        rows.append({"Stock": s, "Sector": sec, "Side": side, "Score": None, "Class": "WAIT", "Partial /70": round(pts, 1),
+                     "7-cond": None, "OR discovery": "", "Trend /25": p1, "Sector /20": p2, "Volume /15": p3, "ZGL room /10": p4,
                      "Opt RSI1h /15": None, "Fut OI /10": None, "Spread /5": None,
-                     "LTP": round(float(last), 2), "Next ZGL": best["nxt"],
-                     "Room %": None if best["room"] is None else round(best["room"], 2),
+                     "LTP": round(float(last), 2), "Day %": round((last / pdc - 1) * 100, 2), "Next ZGL": nxt,
+                     "Room %": None if room is None else round(room, 2),
+                     "ZGL support": sup, "Support %": None if sup_room is None else round(sup_room, 2),
                      "PDH/PDL break": "YES" if brk else "", "PDH": round(pdh, 2), "PDL": round(pdl, 2),
-                     "RSI6": round(float(r6.iloc[-1]), 1), "Supertrend": "UP" if std.iloc[-1] == 1 else "DOWN",
-                     "RVOL": round(float(rvol), 2), "Shares today": int(v.iloc[-1]),
+                     "RSI6": round(r6v, 1), "Supertrend": "UP" if std.iloc[-1] == 1 else "DOWN",
+                     "RVOL": None if rvol_use != rvol_use else round(float(rvol_use), 2), "Shares today": shares,
+                     "c_rsi6": c_rsi6, "c_s20": bool(c_s20), "c_s200": bool(c_s200), "c_st": bool(c_st), "c_rvol": c_rvol, "c_sh": c_sh,
                      "Sector up %": round(float(up_share[sec]), 0),
                      "5d vs sector": round(float(R.loc[s, 5] - secmed.loc[sec, 5]), 2),
-                     "Data day": str(d.index[-1].date())})
+                     "Avg gap 20d %": round(float(gaps.mean()), 2), "Data day": str(d.index[-1].date())})
     out = pd.DataFrame(rows)
     if len(out):
-        out = out.sort_values("Score %", ascending=False).reset_index(drop=True)
+        out = out.sort_values("Partial /70", ascending=False).reset_index(drop=True)
     return out
 
 def frame_v(raw, t):
@@ -499,31 +514,63 @@ def spread_pct(q):
     except Exception:
         return None
 
-@st.cache_data(ttl=300, show_spinner="Adding option RSI, futures OI and spread for the top 20 (Angel) ...")
+# ---------- persistent log: first recorded option premium + next-session tracking ----------
+import json, os
+LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "positional_log.json")
+
+def log_load():
+    try:
+        with open(LOG_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+def log_save(lg):
+    try:
+        os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
+        cut = str(today_ist() - timedelta(days=15))                 # keep 15 days
+        lg = {k: v for k, v in lg.items() if k.split("|")[0] >= cut}
+        with open(LOG_PATH, "w", encoding="utf-8") as f:
+            json.dump(lg, f)
+    except Exception:
+        pass
+
+TOP_N = 26                                                         # 4 chart windows: 6 + 6 + 6 + 8
+
+@st.cache_data(ttl=300, show_spinner="Adding option RSI, futures OI and spread for the top 26 (Angel) ...")
 def enrich_top(pt_records, key):
-    """full 100-point score for the top 20: + option RSI 1h(5) 15, futures price/OI 10, option spread 5"""
-    rows = []
+    """full 100-point score for the top 26 (by partial /70): option RSI 1h(5) 15, futures price/OI 10, option spread 5.
+    Missing option contract / option candles = WAIT (critical). Missing OI or spread = 0 points."""
     picks = []
-    for r in pt_records[:20]:
+    for r in pt_records[:TOP_N]:
         c = atm_contract(r["Stock"], r["Side"], r["LTP"])
         f = fut_contract(r["Stock"])
         picks.append((r, c, f))
     tok = [str(c.token) for _, c, _ in picks if c is not None] + [str(f.token) for _, _, f in picks if f is not None]
     quotes = angel_quotes(tok) if tok else {}
+    rows = []
     for r, c, f in picks:
         r = dict(r); sg = 1 if r["Side"] == "CE" else -1
-        p5 = p6 = p7 = 0; rsi1h = oi = sp = None
-        if c is not None:
-            r["Contract"] = c.symbol; r["Expiry"] = str(c.exp); r["Strike"] = c.strike; r["Lot"] = c.lotsize
+        p5 = p6 = p7 = 0; rsi1h = oi = sp = None; c_opt = False; missing = []
+        if c is None:
+            missing.append("no option contract")
+        else:
+            r["Contract"] = c.symbol; r["Expiry"] = str(c.exp); r["Strike"] = c.strike; r["Lot"] = int(float(c.lotsize))
+            r["Opt token"] = str(c.token)
             h1 = angel_candles("NFO", str(c.token), "1h", days=20)
             if len(h1) > 6:
                 rr = rsi(h1.Close, 5)
                 rsi1h = round(float(rr.iloc[-1]), 1)
                 p5 = (10 if rr.iloc[-1] >= 60 else 6 if rr.iloc[-1] >= 50 else 0) + (5 if rr.iloc[-1] > rr.iloc[-2] else 0)
+                c_opt = bool(rr.iloc[-1] > 70)
+            else:
+                missing.append("no option 1h candles")
             q = quotes.get(str(c.token), {})
             sp = spread_pct(q)
             p7 = 0 if sp is None else 5 if sp <= 1 else 3 if sp <= 2 else 1 if sp <= 4 else 0
-            r["First premium"] = q.get("open"); r["Option LTP"] = q.get("ltp")
+            ltp = q.get("ltp")
+            r["Option LTP"] = None if ltp is None else round(float(ltp), 2)
+            if ltp is None and len(h1): r["Option LTP"] = round(float(h1.Close.iloc[-1]), 2)
         if f is not None:
             qf = quotes.get(str(f.token), {})
             pc = qf.get("percentChange")
@@ -532,12 +579,71 @@ def enrich_top(pt_records, key):
                 if float(pc) * sg > 0 and oi > 0: p6 = 10          # price with us + OI building
                 elif float(pc) * sg > 0: p6 = 5                      # price with us, OI unwinding
             r["Fut %"] = pc; r["Fut OI chg %"] = None if oi is None else round(oi, 2)
+        conds = [r["c_rsi6"], r["c_s20"], r["c_s200"], r["c_st"], r["c_rvol"], r["c_sh"], c_opt]
+        n7 = int(sum(bool(x) for x in conds))
+        r["7-cond"] = f"{n7}/7"
+        r["OR discovery"] = "YES" if (n7 >= 4 or (r["c_rsi6"] and (r["c_s20"] or r["c_st"])) or
+                                       (c_opt and r["c_rvol"] and r["c_sh"])) else ""
         r["Opt RSI1h /15"] = p5; r["Fut OI /10"] = p6; r["Spread /5"] = p7
         r["Opt RSI1h(5)"] = rsi1h; r["Spread %"] = None if sp is None else round(sp, 2)
-        tot = r["Trend /25"] + r["Sector /20"] + r["Volume /15"] + r["ZGL room /10"] + p5 + p6 + p7
-        r["Score %"] = round(tot, 1); r["Class"] = classify(tot); r["Data"] = "FULL 100 (Angel)"
+        if missing:
+            r["Score"] = None; r["Class"] = "WAIT"; r["Data"] = "WAIT: " + ", ".join(missing)
+        else:
+            tot = r["Trend /25"] + r["Sector /20"] + r["Volume /15"] + r["ZGL room /10"] + p5 + p6 + p7
+            r["Score"] = round(tot, 1); r["Class"] = classify(tot); r["Data"] = "FULL 100 (Angel)"
         rows.append(r)
-    return pd.DataFrame(rows).sort_values("Score %", ascending=False)
+    return pd.DataFrame(rows)
+
+def update_log(TOP):
+    """record the first option premium when a stock first reaches STRENGTHENING/HIGH today; refresh last premium"""
+    lg = log_load(); now = datetime.now(IST).strftime("%H:%M"); day = str(today_ist())
+    for _, r in TOP.iterrows():
+        if r.Class not in ("HIGH PRIORITY", "STRENGTHENING") or not isinstance(r.get("Contract"), str): continue
+        k = f"{day}|{r.Stock}|{r.Side}"
+        e = lg.get(k)
+        if e is None:
+            lg[k] = {"first_time": now, "contract": r.Contract, "token": r["Opt token"], "expiry": r.Expiry,
+                     "strike": r.Strike, "lot": r.Lot, "first_premium": r["Option LTP"], "first_score": r.Score,
+                     "first_class": r.Class, "best_class": r.Class, "spot_first": r.LTP}
+        else:
+            if r.Class == "HIGH PRIORITY": e["best_class"] = "HIGH PRIORITY"
+        lg[k]["last_premium"] = r["Option LTP"]; lg[k]["last_time"] = now; lg[k]["last_score"] = r.Score
+    log_save(lg)
+    return lg
+
+def sustained(live, sym, side):
+    """sustained buying/selling: >= 4 of the last 6 five-minute candles closed in the trade direction
+    AND price on the right side of today's VWAP"""
+    try:
+        d = live[sym + ".NS"][["Open", "High", "Low", "Close", "Volume"]].dropna().copy()
+        d.index = d.index.tz_convert(IST)
+        d = d[[ix.date() == d.index[-1].date() for ix in d.index]]
+        if len(d) < 30: return ""
+        tp = (d.High + d.Low + d.Close) / 3
+        vwap = float((tp * d.Volume).sum() / max(d.Volume.sum(), 1))
+        m5 = d.resample("5min").agg({"Open": "first", "Close": "last"}).dropna().iloc[-6:]
+        sg = 1 if side == "CE" else -1
+        n = int((((m5.Close - m5.Open) * sg) > 0).sum())
+        ok = n >= 4 and (float(d.Close.iloc[-1]) - vwap) * sg > 0
+        return f"{'YES' if ok else 'no'} ({n}/6, {'above' if d.Close.iloc[-1] > vwap else 'below'} VWAP)"
+    except Exception:
+        return ""
+
+def voice(text):
+    """spoken alert (Google TTS); falls back to a beep"""
+    try:
+        from gtts import gTTS
+        import io
+        buf = io.BytesIO(); gTTS(text, lang="en", tld="co.in").write_to_fp(buf)
+        st.audio(buf.getvalue(), format="audio/mp3", autoplay=True)
+    except Exception:
+        import io, wave
+        sr = 16000; tt = np.arange(int(sr * 0.6)) / sr
+        y = (np.sin(2 * np.pi * 880 * tt) * 0.4 * 32767).astype(np.int16)
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as w:
+            w.setnchannels(1); w.setsampwidth(2); w.setframerate(sr); w.writeframes(y.tobytes())
+        st.audio(buf.getvalue(), format="audio/wav", autoplay=True)
 
 # ======================= OPTION CHART =======================
 def draw_option_chart(sym, side, expiry, strike, tf, ema_n, s1, s2, rsi_n, rsi_ma, st_n, st_m, show_zgl, height=740, key=None):
@@ -768,6 +874,12 @@ def imp_observe(hour_key):
     T = H[H.Date == last].copy()
     return H, T, last
 
+def dl(df, name, key, day=None):
+    """download button with a clear file name: NAME_YYYY-MM-DD_HHMM.csv"""
+    stamp = f"{day or today_ist()}_{datetime.now(IST).strftime('%H%M')}"
+    st.download_button(f"Download {name}", df.to_csv(index=False).encode(), file_name=f"{name}_{stamp}.csv",
+                       mime="text/csv", key=key)
+
 @st.fragment(run_every=REFRESH_SEC)
 def board():
     try:
@@ -803,6 +915,7 @@ def board():
     st.subheader("Sectors")
     st.dataframe(g[["Sector", "Tags", "Side", "Gap %", "From open %", "Day %", "Up", "Stocks"]].round(2),
                  hide_index=True, width="stretch")
+    dl(g[["Sector", "Tags", "Side", "Gap %", "From open %", "Day %", "Up", "Stocks"]].round(2), "SECTORS", "dl_sec", sday)
     ce_secs = list(dict.fromkeys(news_ce + list(g[g.Side == "CE"].Sector.head(3))))
     pe_secs = list(dict.fromkeys(news_pe + list(g[g.Side == "PE"].Sector.head(2))))
     cols = ["Stock", "Tag", "Sector", "LTP", "Gap %", "From open %", "Next ZGL", "Room %", "RVOL", "RVOL rank", "Shares (L)", "Open", "PDH", "PDL", "5d vs sector"]
@@ -849,9 +962,11 @@ def board():
     with c1:
         st.subheader("CE stocks")
         st.dataframe(ce[cols_ce], hide_index=True, width="stretch")
+        dl(ce[cols_ce], "CE", "dl_ce", sday)
     with c2:
         st.subheader("PE stocks")
         st.dataframe(pe[cols_pe], hide_index=True, width="stretch")
+        dl(pe[cols_pe], "PE", "dl_pe", sday)
     # alerts: news-sector stock crossing PDH (CE) / PDL (PE)
     seen = st.session_state.setdefault("alerted", set())
     for _, r in ce[ce.Sector.isin(news_ce) & ce["Above PDH"]].iterrows():
@@ -871,6 +986,7 @@ def board():
                 seen.add(k); st.toast(f"{r.Side} {r.Stock} RSI aligned {r.Time.strftime('%H:%M')} @ {r.Price}")
         L["Time"] = L.Time.dt.strftime("%H:%M")
         st.dataframe(L, hide_index=True, width="stretch", height=360)
+        dl(L, "ALERTS", "dl_alerts", sday)
     else:
         st.write("No alerts yet.")
 
@@ -881,65 +997,153 @@ with tab1:
     board()
 
 with tab2:
-    st.caption("From POSITIONAL_PRIORITY_ZGL. Yahoo part (all 218): daily trend 25 | sector 1/3/5/10d 20 | volume 15 | ZGL room 10. "
-               "Angel part (top 20): option RSI 1h(5) 15 | futures price & OI 10 | option spread 5. Top 20 = full 100 points; "
-               "others = Yahoo points / 70. Weights not forward-tested yet. Manual entry and exit only.")
+    st.caption("POSITIONAL_PRIORITY_ZGL. Side = original GAPBOARD direction (LTP vs previous close). The top 26 by the Yahoo part "
+               "(trend 25 + sector 20 + volume 15 + ZGL room 10) get the Angel part (option RSI 1h(5) 15, futures price & OI 10, "
+               "spread 5) and a full 100-point class. No option data = WAIT. 7-cond = RSI6 >70 (<30 PE), SMA20, SMA200, "
+               "Supertrend 7,3, RVOL >=1.2, shares >=50,000, option RSI1h(5) >70. Weights not forward-tested. Manual entry and exit only.")
     if st.button("Refresh scores"):
         positional_table.clear(); enrich_top.clear()
     try:
         PT = positional_table(str(today_ist()), str(int(time.time()) // 300))
     except Exception as e:
         PT = pd.DataFrame(); st.error(f"Yahoo error: {e}")
+    TOP = pd.DataFrame()
     if len(PT):
-        PT["Data"] = "Yahoo only (/70)"
         if angel_ready():
             try:
-                TOP = enrich_top(PT.head(20).to_dict("records"), str(int(time.time()) // 300))
-                PT = pd.concat([TOP, PT.iloc[20:]], ignore_index=True)
+                TOP = enrich_top(PT.head(TOP_N).to_dict("records"), str(int(time.time()) // 300))
             except Exception as e:
-                st.warning(f"Angel data not added ({e}). Showing Yahoo-only scores.")
+                st.warning(f"Angel data not added ({e}). Every stock shows WAIT.")
         else:
-            st.warning("Angel One login not set up yet (Streamlit Secrets) - option RSI, futures OI and spread are not scored.")
-        PT = PT.sort_values("Score %", ascending=False).reset_index(drop=True)
-        top = PT[PT.Class == "HIGH PRIORITY"].head(2)
-        if top.empty:
-            top = PT.head(2)
-            st.info("No stock reaches HIGH PRIORITY (85+) now - showing the top 2 by score.")
+            st.warning("Angel One login not set up (Streamlit Secrets) - every stock shows WAIT.")
+        REST = PT.iloc[TOP_N:].copy() if len(TOP) else PT.copy()
+        REST["Data"] = "WAIT: no option data (outside top 26)" if len(TOP) else "WAIT: no Angel data"
+        lg = log_load()
+        if len(TOP):
+            lg = update_log(TOP)
+            try:
+                live_now = load_live(str(int(time.time()) // REFRESH_SEC))
+            except Exception:
+                live_now = None
+            TOP["Sustained (30m)"] = [sustained(live_now, r.Stock, r.Side) if live_now is not None else "" for r in TOP.itertuples()]
+            day = str(today_ist())
+            fe = [lg.get(f"{day}|{r.Stock}|{r.Side}") for r in TOP.itertuples()]
+            TOP["First seen"] = [e["first_time"] if e else "" for e in fe]
+            TOP["First premium"] = [e["first_premium"] if e else None for e in fe]
+            TOP["Premium chg %"] = [round((r["Option LTP"] / e["first_premium"] - 1) * 100, 1)
+                                    if e and e.get("first_premium") and r["Option LTP"] else None
+                                    for (_, r), e in zip(TOP.iterrows(), fe)]
+            TOP = TOP.sort_values("Score", ascending=False, na_position="last")
+        ALL = pd.concat([TOP, REST], ignore_index=True)
+
+        # ---- top 2 (gold) + voice alert on a new HIGH PRIORITY ----
+        hp = TOP[TOP.Class == "HIGH PRIORITY"].head(2) if len(TOP) else pd.DataFrame()
+        top2 = hp if len(hp) else (TOP.dropna(subset=["Score"]).head(2) if len(TOP) else pd.DataFrame())
+        spoken = st.session_state.setdefault("spoken", set())
+        say = []
+        for _, r in hp.iterrows():
+            k = f"{today_ist()}|{r.Stock}|{r.Side}"
+            if k not in spoken:
+                spoken.add(k)
+                st.toast(f"HIGH PRIORITY {r.Side} {r.Stock} - score {r.Score}")
+                say.append(f"{r.Stock} {'call' if r.Side == 'CE' else 'put'}")
+        if say:
+            voice("High priority. " + ". ".join(say) + ".")             # one spoken alert for all new ones
         st.markdown("""<style>@keyframes gold{0%{box-shadow:0 0 0 2px #ffd700}50%{box-shadow:0 0 14px 4px #ffd700}100%{box-shadow:0 0 0 2px #ffd700}}
-        .gcard{border:2px solid #ffd700;border-radius:10px;padding:10px 14px;margin:6px 0;animation:gold 1.4s infinite}</style>""",
-                    unsafe_allow_html=True)
-        cols = st.columns(2)
-        for i, (_, r) in enumerate(top.iterrows()):
-            nz = "open sky" if r["Next ZGL"] is None or pd.isna(r["Next ZGL"]) else f'{r["Next ZGL"]:g} ({r["Room %"]}%)'
-            con = r.get("Contract") if isinstance(r.get("Contract"), str) else "-"
-            cols[i].markdown(f"""<div class="gcard"><b>{r.Side} {r.Stock}</b> &nbsp; {r.Sector} &nbsp; <b>{con}</b><br>
-            Score <b>{r["Score %"]}</b> - {r.Class} ({r.Data})<br>LTP {r.LTP} | next ZGL {nz}<br>
-            Trend {r["Trend /25"]}/25 | Sector {r["Sector /20"]}/20 | Vol {r["Volume /15"]}/15 | Room {r["ZGL room /10"]}/10 |
-            Opt RSI {r["Opt RSI1h /15"]}/15 | Fut OI {r["Fut OI /10"]}/10 | Spread {r["Spread /5"]}/5<br>
-            Supertrend {r.Supertrend} | RSI6 {r.RSI6} | RVOL {r.RVOL} | PDH/PDL break {r["PDH/PDL break"] or "no"}</div>""",
-                             unsafe_allow_html=True)
+        .gcard{border:2px solid #ffd700;border-radius:10px;padding:10px 14px;margin:6px 0;animation:gold 1.4s infinite}
+        .rbox{border:2px solid #888;border-radius:10px;padding:8px 12px;margin:6px 0}</style>""", unsafe_allow_html=True)
+        if len(top2):
+            if hp.empty: st.info("No stock reaches HIGH PRIORITY (85+) now - showing the top 2 by score.")
+            cols = st.columns(2)
+            for i, (_, r) in enumerate(top2.iterrows()):
+                nz = "open sky" if r["Next ZGL"] is None or pd.isna(r["Next ZGL"]) else f'{r["Next ZGL"]:g} ({r["Room %"]}%)'
+                fp = "-" if r.get("First premium") is None or pd.isna(r.get("First premium")) else f'{r["First premium"]:g} at {r["First seen"]}'
+                cols[i].markdown(f"""<div class="gcard"><b>{r.Side} {r.Stock}</b> &nbsp; {r.Sector} &nbsp; <b>{r.get("Contract", "-")}</b><br>
+                Score <b>{r.Score}</b> - {r.Class} | 7-cond {r["7-cond"]} | OR discovery {r["OR discovery"] or "no"}<br>
+                LTP {r.LTP} ({r["Day %"]}%) | option {r.get("Option LTP")} | first premium {fp}<br>
+                next ZGL {nz} | sustained {r.get("Sustained (30m)", "")} | PDH/PDL break {r["PDH/PDL break"] or "no"}</div>""",
+                                 unsafe_allow_html=True)
+
+            # ---- overnight review 3:00 - 3:15 PM ----
+            nowt = datetime.now(IST).time()
+            live_win = dtime(15, 0) <= nowt < dtime(15, 15)
+            st.subheader("Overnight review" + (" - REVIEW NOW (3:00-3:15 PM)" if live_win else " (review window 3:00-3:15 PM)"))
+            rv = []
+            for _, r in top2.iterrows():
+                try:
+                    dte = (datetime.strptime(str(r.Expiry), "%Y-%m-%d").date() - today_ist()).days
+                except Exception:
+                    dte = None
+                prem = r.get("Option LTP")
+                rv.append({"Stock": r.Stock, "Side": r.Side, "Contract": r.get("Contract"), "Days to expiry": dte,
+                           "Premium now": prem, "First premium": r.get("First premium"), "Chg %": r.get("Premium chg %"),
+                           "Lot": r.get("Lot"), "Max loss / lot (Rs)": None if prem is None or pd.isna(prem) or pd.isna(r.get("Lot")) else round(prem * r.Lot),
+                           "Avg overnight gap 20d %": r["Avg gap 20d %"],
+                           "ZGL support" if r.Side == "CE" else "ZGL resistance": r["ZGL support"], "Distance %": r["Support %"],
+                           "Sustained (30m)": r.get("Sustained (30m)"), "7-cond": r["7-cond"], "Class": r.Class})
+            st.markdown(f'<div class="{"gcard" if live_win else "rbox"}">Check: expiry / time decay (days to expiry), overnight gap risk '
+                        f'(average gap), max acceptable loss (full premium x lot), and ZGL support/resistance distance.</div>',
+                        unsafe_allow_html=True)
+            st.dataframe(pd.DataFrame(rv), hide_index=True, width="stretch")
+
+        # ---- full table ----
         f1, f2, f3 = st.columns(3)
         side_f = f1.multiselect("Side", ["CE", "PE"], default=["CE", "PE"])
-        cls_f = f2.multiselect("Class", ["HIGH PRIORITY", "STRENGTHENING", "WATCH", "LOW PRIORITY"],
+        cls_f = f2.multiselect("Class", ["HIGH PRIORITY", "STRENGTHENING", "WATCH", "LOW PRIORITY", "WAIT"],
                                default=["HIGH PRIORITY", "STRENGTHENING", "WATCH"])
         sec_f = f3.multiselect("Sector", list(SECTORS))
-        V = PT[PT.Side.isin(side_f) & PT.Class.isin(cls_f)]
+        V = ALL[ALL.Side.isin(side_f) & ALL.Class.isin(cls_f)]
         if sec_f: V = V[V.Sector.isin(sec_f)]
+        show = ["Stock", "Side", "Class", "Score", "7-cond", "OR discovery", "Sector", "LTP", "Day %", "Contract", "Option LTP",
+                "First premium", "First seen", "Premium chg %", "Sustained (30m)", "Trend /25", "Sector /20", "Volume /15",
+                "ZGL room /10", "Opt RSI1h /15", "Fut OI /10", "Spread /5", "Partial /70", "Next ZGL", "Room %", "ZGL support",
+                "Support %", "PDH/PDL break", "RSI6", "Supertrend", "RVOL", "Shares today", "Opt RSI1h(5)", "Spread %", "Fut %",
+                "Fut OI chg %", "Expiry", "Lot", "Avg gap 20d %", "Data"]
+        V = V[[c for c in show if c in V.columns]]
         st.dataframe(V, hide_index=True, width="stretch", height=520)
+        dl(V, "POSITIONAL", "dl_pos")
+
+        # ---- next session: contracts first flagged on earlier days ----
+        prev = {k: v for k, v in lg.items() if k.split("|")[0] < str(today_ist())}
+        if prev:
+            st.subheader("Carried from earlier sessions (same option contract)")
+            now_q = {}
+            if angel_ready():
+                try:
+                    now_q = angel_quotes(sorted({v["token"] for v in prev.values() if v.get("token")}))
+                except Exception:
+                    now_q = {}
+            cr = []
+            for k, v in sorted(prev.items(), reverse=True):
+                dday, sym, sd = k.split("|")
+                q = now_q.get(str(v.get("token")), {})
+                pn = q.get("ltp")
+                cr.append({"Flagged on": dday, "First seen": v.get("first_time"), "Stock": sym, "Side": sd,
+                           "Contract": v.get("contract"), "Best class": v.get("best_class"),
+                           "First premium": v.get("first_premium"), "Last premium that day": v.get("last_premium"),
+                           "Premium now": pn,
+                           "Chg % from first": None if pn is None or not v.get("first_premium") else round((float(pn) / v["first_premium"] - 1) * 100, 1)})
+            CR = pd.DataFrame(cr)
+            st.dataframe(CR, hide_index=True, width="stretch")
+            dl(CR, "CARRY_OVER", "dl_carry")
         st.caption("Holding notes (from the file): don't exit only on 1m/5m RSI weakness; watch the 1h chart, sector reversal and ZGL "
-                   "support/resistance; review overnight holding 3:00-3:15 PM; check expiry, time decay, gap risk and max loss.")
-        st.session_state["top_rows"] = PT.head(30)[["Stock", "Side", "LTP"]].to_dict("records")
+                   "support/resistance; review overnight holding 3:00-3:15 PM; check expiry, time decay, gap risk and max loss. "
+                   "The first-premium log is kept on the Streamlit server and is cleared if the app restarts (e.g. after a GitHub update).")
+        st.session_state["top_rows"] = (TOP[["Stock", "Side", "LTP", "Class", "Score", "Contract", "Expiry", "Strike"]]
+                                        .to_dict("records") if len(TOP) and "Contract" in TOP.columns else
+                                        PT.head(TOP_N)[["Stock", "Side", "LTP"]].to_dict("records"))
 
 with tab3:
     if not angel_ready():
         st.error("Option charts need your Angel One login in Streamlit Secrets. Yahoo has no NSE option prices.")
     else:
-        tops = st.session_state.get("top_rows", [])
-        c1, c2, c3 = st.columns([1, 1, 2])
+        tops = st.session_state.get("top_rows", [])[:TOP_N]
+        c1, c2, c3 = st.columns([1, 2.2, 2])
         tf = c1.selectbox("Timeframe (all charts)", list(ANGEL_IV), index=2)
-        n_show = c2.selectbox("Charts", [4, 6, 8, 10, 12, 16, 20], index=3)
-        c3.caption("Opens by itself: ATM option of the top stocks from Positional priority, nearest expiry "
-                   "(next one if 3 or fewer days left), CE or PE as scored. Grey line + yellow ZGL + red PDH/PDL = stock, right axis.")
+        WINS = {"W1 (1-6)": (0, 6), "W2 (7-12)": (6, 12), "W3 (13-18)": (12, 18), "W4 (19-26)": (18, 26)}
+        win = c2.radio("Window", list(WINS), horizontal=True)
+        c3.caption("26 seats = 6 + 6 + 6 + 8, in Positional priority order. Gold border = top-2 HIGH PRIORITY. "
+                   "Grey line + yellow ZGL + red PDH/PDL = stock, right axis.")
         with st.expander("Indicator settings"):
             a1, a2, a3, a4, a5, a6, a7, a8 = st.columns(8)
             ema_n = a1.number_input("EMA", 2, 400, 89)
@@ -951,18 +1155,32 @@ with tab3:
             st_m = a7.number_input("Supertrend mult", 0.5, 10.0, 3.0, step=0.5)
             show_z = a8.checkbox("Stock + ZGL (right axis)", value=True)
         ind = (int(ema_n), int(s1), int(s2), int(rsi_n), int(rsi_ma), int(st_n), float(st_m), show_z)
+        st.markdown("""<style>@keyframes goldc{0%{box-shadow:0 0 0 3px #ffd700}50%{box-shadow:0 0 18px 6px #ffd700}100%{box-shadow:0 0 0 3px #ffd700}}
+        .st-key-gold0, .st-key-gold1 {border:3px solid #ffd700 !important;border-radius:10px;padding:6px;animation:goldc 1.4s infinite}</style>""",
+                    unsafe_allow_html=True)
+        gold = [(r["Stock"], r["Side"]) for r in tops if r.get("Class") == "HIGH PRIORITY"][:2]
         if not tops:
             st.info("Waiting for Positional priority scores ...")
+        lo, hi = WINS[win]
         grid = st.columns(2)
-        for i, r in enumerate(tops[:n_show]):
-            with grid[i % 2]:
-                try:
-                    c = atm_contract(r["Stock"], r["Side"], float(r["LTP"]))
-                    if c is None:
-                        st.warning(f"{r['Stock']}: no option contract found"); continue
-                    draw_option_chart(r["Stock"], r["Side"], c.exp, c.strike, tf, *ind, height=560, key=f"auto{i}")
-                except Exception as e:
-                    st.error(f"{r['Side']} {r['Stock']}: {e}")
+        for j, r in enumerate(tops[lo:hi]):
+            i = lo + j
+            with grid[j % 2]:
+                gk = gold.index((r["Stock"], r["Side"])) if (r["Stock"], r["Side"]) in gold else None
+                box = st.container(key=f"gold{gk}") if gk is not None else st.container()
+                with box:
+                    st.markdown(f"**#{i + 1}  {r['Side']} {r['Stock']}**  {r.get('Class', '')}  {'' if r.get('Score') is None else r.get('Score')}")
+                    try:
+                        if isinstance(r.get("Contract"), str) and r.get("Expiry"):
+                            exp = datetime.strptime(str(r["Expiry"]), "%Y-%m-%d").date(); stk = float(r["Strike"])
+                        else:
+                            c = atm_contract(r["Stock"], r["Side"], float(r["LTP"]))
+                            if c is None:
+                                st.warning(f"{r['Stock']}: no option contract found"); continue
+                            exp, stk = c.exp, c.strike
+                        draw_option_chart(r["Stock"], r["Side"], exp, stk, tf, *ind, height=520, key=f"auto{i}")
+                    except Exception as e:
+                        st.error(f"{r['Side']} {r['Stock']}: {e}")
         with st.expander("Open any other stock / strike"):
             m1, m2, m3, m4 = st.columns([2, 1, 1.4, 1.4])
             sym = m1.selectbox("Stock", list(SYM2SEC))
@@ -1016,6 +1234,7 @@ with tab4:
                     seen.add(k); st.toast(f"BURST {r.Stock} ({r.Sector}) {r['Last candle']} - {r['Last hr burst']}x volume, "
                                           f"{r['Streak hrs']} hrs above 1h SMA9")
             st.dataframe(W, hide_index=True, width="stretch", height=640)
+            dl(W, "SMA9_WATCH", "dl_watch")
 
 with tab5:
     st.caption(f"Rule at the day's close: 1h close above SMA 21 for {OBS_HRS}+ hourly candles in a row AND daily RSI(8) > {OBS_RSI}. "
@@ -1042,6 +1261,8 @@ with tab5:
             OT = OT.sort_values(["First in sector", "NEW", "Daily RSI8"], ascending=False)
             st.dataframe(OT[["Stock", "Tag", "Sector", "Close", "Hrs above SMA21", "% above SMA21", "Daily RSI8", "Next ZGL", "Room %"]],
                          hide_index=True, width="stretch")
+            dl(OT[["Stock", "Tag", "Sector", "Close", "Hrs above SMA21", "% above SMA21", "Daily RSI8", "Next ZGL", "Room %"]],
+               "IMP_OBSERVE", "dl_obs")
             st.subheader("By date - new stocks each session")
             cnt = OH.groupby("Date").agg(Total=("Stock", "size"), New=("NEW", "sum"), First=("First in sector", "sum")).reset_index()
             cnt = cnt.sort_values("Date", ascending=False)
